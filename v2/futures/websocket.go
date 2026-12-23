@@ -83,15 +83,26 @@ var wsServe = func(cfg *WsConfig, handler WsHandler, errHandler ErrHandler) (don
 	return
 }
 
-func keepAlive(c *websocket.Conn, timeout time.Duration) {
-	ticker := time.NewTicker(timeout)
+// keepAlive pings the server every interval and closes the connection if a ping is not
+// answered within 10s (or within interval, if that is shorter).
+func keepAlive(c *websocket.Conn, interval time.Duration) {
+	// Pongs are read between message handler calls, so this must exceed the slowest handler call.
+	pongTimeout := 10 * time.Second
+	if pongTimeout > interval {
+		pongTimeout = interval
+	}
 
-	lastResponse := time.Now()
-	c.SetPongHandler(func(msg string) error {
-		lastResponse = time.Now()
+	// Buffered so that the pong handler never blocks the read loop.
+	pong := make(chan struct{}, 1)
+	c.SetPongHandler(func(string) error {
+		select {
+		case pong <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 
+	ticker := time.NewTicker(interval)
 	go func() {
 		defer ticker.Stop()
 		for {
@@ -100,13 +111,36 @@ func keepAlive(c *websocket.Conn, timeout time.Duration) {
 			if err != nil {
 				return
 			}
-			<-ticker.C
-			if time.Since(lastResponse) > timeout {
+
+			if !waitPong(pong, pongTimeout) {
 				c.Close()
 				return
 			}
+
+			// Wait for the next ping time.
+			<-ticker.C
 		}
 	}()
+}
+
+// waitPong returns true as soon as a pong arrives, or false if none arrives within timeout.
+func waitPong(pong <-chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-pong:
+		return true
+	case <-timer.C:
+	}
+
+	// select picks randomly when both are ready, so check for a pong again.
+	select {
+	case <-pong:
+		return true
+	default:
+		return false
+	}
 }
 
 var WsGetReadWriteConnection = func(cfg *WsConfig) (*websocket.Conn, error) {
