@@ -340,7 +340,6 @@ func NewConnection(
 	wsConn := &connection{
 		conn:                   underlyingWsConn,
 		connectionMu:           sync.Mutex{},
-		lastResponseMu:         sync.Mutex{},
 		initUnderlyingWsConnFn: initUnderlyingWsConnFn,
 		keepaliveTimeout:       keepaliveTimeout,
 		isKeepAliveNeeded:      isKeepAliveNeeded,
@@ -357,8 +356,6 @@ func NewConnection(
 type connection struct {
 	conn                   *websocket.Conn
 	connectionMu           sync.Mutex
-	lastResponse           time.Time
-	lastResponseMu         sync.Mutex
 	initUnderlyingWsConnFn func() (*websocket.Conn, error)
 	keepaliveTimeout       time.Duration
 	isKeepAliveNeeded      bool
@@ -388,46 +385,62 @@ func (c *connection) RestoreConnection() (Connection, error) {
 	return NewConnection(c.initUnderlyingWsConnFn, c.isKeepAliveNeeded, c.keepaliveTimeout)
 }
 
-// keepAlive handles ping-pong for connection
-func (c *connection) keepAlive(timeout time.Duration) {
-	ticker := time.NewTicker(timeout)
+// keepAlive pings the server every interval and closes the connection if a ping is not
+// answered within 10s (or within interval, if that is shorter).
+func (c *connection) keepAlive(interval time.Duration) {
+	// Pongs are read between message handler calls, so this must exceed the slowest handler call.
+	pongTimeout := 10 * time.Second
+	if pongTimeout > interval {
+		pongTimeout = interval
+	}
 
-	c.updateLastResponse()
-
-	c.conn.SetPongHandler(func(msg string) error {
-		c.updateLastResponse()
+	// Buffered so that the pong handler never blocks the read loop.
+	pong := make(chan struct{}, 1)
+	c.conn.SetPongHandler(func(string) error {
+		select {
+		case pong <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 
+	ticker := time.NewTicker(interval)
 	go func() {
 		defer ticker.Stop()
 		for {
-			err := c.ping()
-			if err != nil {
+			if err := c.ping(); err != nil {
 				return
 			}
 
-			<-ticker.C
-			if c.isLastResponseOutdated(timeout) {
+			if !waitPong(pong, pongTimeout) {
 				c.Close()
 				return
 			}
+
+			// Wait for the next ping time.
+			<-ticker.C
 		}
 	}()
 }
 
-// updateLastResponse sets lastResponse now
-func (c *connection) updateLastResponse() {
-	c.lastResponseMu.Lock()
-	defer c.lastResponseMu.Unlock()
-	c.lastResponse = time.Now()
-}
+// waitPong returns true as soon as a pong arrives, or false if none arrives within timeout.
+func waitPong(pong <-chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
-// isLastResponseOutdated checks that time since last pong message exceeded timeout
-func (c *connection) isLastResponseOutdated(timeout time.Duration) bool {
-	c.lastResponseMu.Lock()
-	defer c.lastResponseMu.Unlock()
-	return time.Since(c.lastResponse) > timeout
+	select {
+	case <-pong:
+		return true
+	case <-timer.C:
+	}
+
+	// select picks randomly when both are ready, so check for a pong again.
+	select {
+	case <-pong:
+		return true
+	default:
+		return false
+	}
 }
 
 // Close thread-safe method for closing connection
